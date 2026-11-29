@@ -1,90 +1,27 @@
-# SocialGraph Backend Integration
+# SocialGraph Backend Notes
 
-## Technology
-- Frontend: Java 23 and JavaFX
-- Database: Neo4j
-- Build system: Maven
-- Graph relationship: (:User)-[:FOLLOWS]->(:User)
+- Frontend: Java 21+ and JavaFX (`Main.java`)
+- Database: Neo4j 5, through the official Java driver
+- Build: Maven (`mvn clean javafx:run`)
+- Graph: `(:User)-[:FOLLOWS]->(:User)`
 
-## User properties
-- userId: unique identifier
-- username: unique, immutable
-- name: required
-- email: required
-- passwordHash: authentication credential for registered accounts
-- bio: optional
+## Where each use case lives
 
-The imported Twitter dataset may provide only user identifiers
-and directed follow relationships.
+| Use cases | Class |
+|---|---|
+| UC-1 to UC-4 (register, log in, view and edit profile) | `service/Neo4jAuthService` |
+| UC-5 to UC-9, UC-13 (follow, unfollow, lists, mutual, recommendations, shortest path) | `service/SocialGraphService` (interface) → `service/Neo4jSocialGraphService` |
+| UC-10, UC-11 (all users, search; paged) | `service/UserSearchService` |
+| UC-12 (popular users; paged) | `service/PopularUsersService` |
 
-Synthetic profile information must be documented separately
-from the original public dataset.
+The exact Cypher for each one is in `database/QUERIES.md`.
 
-Imported accounts must not share a known default password.
+## Rules the services enforce
 
-## Frontend service contract
-
-Implement SocialGraphService using Neo4j.
-
-Required methods:
-- getAllUsers()
-- follow()
-- unfollow()
-- isFollowing()
-- getFollowing()
-- getFollowers()
-- getMutualConnections()
-- getRecommendations()
-- getPopularUsers()
-- getFollowerCount()
-- findShortestPath()
-
-## Authentication
-
-The current AuthService uses temporary in-memory storage.
-
-The final backend must provide persistent:
-- Registration with unique usernames
-- Login and password verification
-- Profile retrieval
-- Profile updates
-
-Do not expose password hashes in the application interface.
-
-## Required graph behavior
-
-Follow:
-- Directed from source to target
-- Reject self-follow
-- Reject duplicate follows
-
-Mutual connections:
-- Users followed by both specified users
-
-Recommendations:
-- Exactly two directed hops
-- Exclude current user
-- Exclude already-followed users
-- Remove duplicates
-
-Popular users:
-- Sort by incoming follower count, descending
-
-Degrees of separation:
-- Shortest directed path
-- Maximum 4 hops
-- Report no path when none exists within the limit
-
-## Final verification
-
-The Neo4j database must contain at least:
-- 1,000 nodes
-- 5,000 relationships
-
-All 13 use cases must operate through the JavaFX application.
-
-The report must include:
-- Application screenshots
-- Primary Cypher queries for each use case
-- Dataset source and preparation details
-- Final graph node and relationship counts
+- Usernames are unique, stored lowercase, and never changed after registration.
+- Passwords are stored as PBKDF2-HMAC-SHA256 hashes and never returned to the UI.
+- Imported dataset users have an empty `passwordHash`, so they cannot log in (except the 20 demo accounts from `generate_profiles.py`).
+- Follow rejects a self-follow and a duplicate follow with a clear message.
+- Recommendations use exactly two hops, exclude yourself and users you already follow, list each user once, and show the top 100.
+- Degrees of separation is the shortest *directed* path, at most 4 hops.
+- All validation errors are `IllegalArgumentException`s, which the UI shows as red messages.

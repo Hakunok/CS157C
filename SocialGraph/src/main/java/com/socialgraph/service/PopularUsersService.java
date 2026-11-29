@@ -4,13 +4,22 @@ import com.socialgraph.model.User;
 import org.neo4j.driver.Driver;
 import org.neo4j.driver.Session;
 
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
+import static com.socialgraph.service.UserMapper.USER_FIELDS;
+import static com.socialgraph.service.UserMapper.normalizeUsername;
+
+/**
+ * UC-12 Explore popular users: everyone ranked by follower count
+ * (incoming FOLLOWS relationships), most-followed first, one page at a time.
+ */
 public class PopularUsersService {
 
-    public record PopularUser(User user, long followers) {}
+    /** A ranked user, their follower count, and whether "me" follows them. */
+    public record PopularUser(User user, long followers, boolean following) {}
+
+    private static final int MAX_PAGE_SIZE = 100;
 
     private final Driver driver;
 
@@ -18,60 +27,45 @@ public class PopularUsersService {
         this.driver = driver;
     }
 
-    public List<PopularUser> getPopularUsers(int page, int pageSize) {
-        int safePage = Math.max(0, page);
-        int safeSize = Math.max(1, Math.min(pageSize, 100));
-        long skip = (long) safePage * safeSize;
+    public List<PopularUser> getPopularUsers(String currentUsername, int page, int pageSize) {
+        int size = Math.max(1, Math.min(pageSize, MAX_PAGE_SIZE));
+        long skip = (long) Math.max(0, page) * size;
+
+        // COUNT { } reads each node's stored degree, so ranking 80k users is fast.
+        String query = """
+            MATCH (u:User)
+            WHERE u.username IS NOT NULL
+            WITH u, COUNT { (u)<-[:FOLLOWS]-() } AS followerCount
+            ORDER BY followerCount DESC, u.username
+            SKIP $skip LIMIT $limit
+            MATCH (me:User {username: $me})
+            RETURN %s,
+                   followerCount,
+                   EXISTS { (me)-[:FOLLOWS]->(u) } AS following
+            ORDER BY followerCount DESC, username""".formatted(USER_FIELDS);
+
+        Map<String, Object> params = Map.of(
+            "me", normalizeUsername(currentUsername),
+            "skip", skip,
+            "limit", size
+        );
 
         try (Session session = driver.session()) {
-            return session.executeRead(tx -> {
-                var result = tx.run(
-                    "MATCH (u:User) " +
-                    "WHERE u.username IS NOT NULL " +
-                    "OPTIONAL MATCH (:User)-[r:FOLLOWS]->(u) " +
-                    "WITH u, count(r) AS followerCount " +
-                    "ORDER BY followerCount DESC, u.username " +
-                    "SKIP $skip LIMIT $limit " +
-                    "RETURN u.username AS username, " +
-                    "coalesce(u.name, u.username) AS name, " +
-                    "coalesce(u.email, '') AS email, " +
-                    "coalesce(u.bio, '') AS bio, " +
-                    "followerCount",
-                    Map.of("skip", skip, "limit", safeSize)
-                );
-
-                List<PopularUser> users = new ArrayList<>();
-
-                while (result.hasNext()) {
-                    var row = result.next();
-
-                    User user = new User(
-                        row.get("username").asString(),
-                        row.get("name").asString(),
-                        row.get("email").asString(),
-                        "",
-                        row.get("bio").asString()
-                    );
-
-                    users.add(new PopularUser(
-                        user,
-                        row.get("followerCount").asLong()
-                    ));
-                }
-
-                return users;
-            });
+            return session.executeRead(tx ->
+                tx.run(query, params).list(row -> new PopularUser(
+                    UserMapper.toUser(row),
+                    row.get("followerCount").asLong(),
+                    row.get("following").asBoolean()
+                ))
+            );
         }
     }
 
     public long countUsers() {
         try (Session session = driver.session()) {
             return session.executeRead(tx ->
-                tx.run(
-                    "MATCH (u:User) " +
-                    "WHERE u.username IS NOT NULL " +
-                    "RETURN count(u) AS total"
-                ).single().get("total").asLong()
+                tx.run("MATCH (u:User) WHERE u.username IS NOT NULL RETURN count(u) AS total")
+                  .single().get("total").asLong()
             );
         }
     }

@@ -5,11 +5,17 @@ import org.neo4j.driver.Driver;
 import org.neo4j.driver.Record;
 import org.neo4j.driver.Session;
 
-import java.util.ArrayList;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 
+import static com.socialgraph.service.UserMapper.USER_FIELDS;
+import static com.socialgraph.service.UserMapper.normalizeUsername;
+
+/**
+ * Neo4j implementation of the social graph use cases.
+ * All graph logic is written in Cypher; Java only validates input
+ * and turns rows into objects.
+ */
 public class Neo4jSocialGraphService implements SocialGraphService {
 
     private final Driver driver;
@@ -18,102 +24,88 @@ public class Neo4jSocialGraphService implements SocialGraphService {
         this.driver = driver;
     }
 
-    private String key(String username) {
-        if (username == null || username.isBlank()) {
-            throw new IllegalArgumentException("Username is required.");
-        }
-        return username.trim().toLowerCase(Locale.ROOT);
-    }
-
-    private User toUser(Record record) {
-        return new User(
-            record.get("username").asString(),
-            record.get("name").asString(),
-            record.get("email").asString(),
-            "",
-            record.get("bio").asString()
-        );
-    }
+    // ---------------------------------------------------------------
+    // Small query helpers
+    // ---------------------------------------------------------------
 
     private List<User> readUsers(String query, Map<String, Object> params) {
         try (Session session = driver.session()) {
-            return session.executeRead(tx -> {
-                List<User> users = new ArrayList<>();
-                var result = tx.run(query, params);
-
-                while (result.hasNext()) {
-                    users.add(toUser(result.next()));
-                }
-
-                return users;
-            });
+            return session.executeRead(tx ->
+                tx.run(query, params).list(UserMapper::toUser)
+            );
         }
     }
 
-    private static final String USER_FIELDS =
-        "u.username AS username, " +
-        "coalesce(u.name, u.username) AS name, " +
-        "coalesce(u.email, '') AS email, " +
-        "coalesce(u.bio, '') AS bio";
+    private Record readSingle(String query, Map<String, Object> params) {
+        try (Session session = driver.session()) {
+            return session.executeRead(tx -> tx.run(query, params).single());
+        }
+    }
+
+    private void requireExists(String username) {
+        if (!userExists(username)) {
+            throw new IllegalArgumentException(
+                "User not found: @" + normalizeUsername(username)
+            );
+        }
+    }
 
     @Override
-    public List<User> getAllUsers() {
-        return readUsers(
-            "MATCH (u:User) " +
-            "WHERE u.username IS NOT NULL " +
-            "RETURN " + USER_FIELDS + " " +
-            "ORDER BY username",
-            Map.of()
-        );
+    public boolean userExists(String username) {
+        return readSingle("""
+            OPTIONAL MATCH (u:User {username: $username})
+            RETURN u IS NOT NULL AS found""",
+            Map.of("username", normalizeUsername(username))
+        ).get("found").asBoolean();
     }
+
+    // ---------------------------------------------------------------
+    // UC-5 Follow / UC-6 Unfollow
+    // ---------------------------------------------------------------
 
     @Override
     public void follow(String sourceUsername, String targetUsername) {
-        String source = key(sourceUsername);
-        String target = key(targetUsername);
+        String source = normalizeUsername(sourceUsername);
+        String target = normalizeUsername(targetUsername);
 
         if (source.equals(target)) {
-            throw new IllegalArgumentException(
-                "You cannot follow yourself."
-            );
+            throw new IllegalArgumentException("You cannot follow yourself.");
         }
+
+        Map<String, Object> params = Map.of("source", source, "target", target);
 
         try (Session session = driver.session()) {
             session.executeWrite(tx -> {
-                var result = tx.run(
-                    "OPTIONAL MATCH (a:User {username: $source}) " +
-                    "OPTIONAL MATCH (b:User {username: $target}) " +
-                    "RETURN a IS NOT NULL AS sourceExists, " +
-                    "b IS NOT NULL AS targetExists",
-                    Map.of("source", source, "target", target)
+                Record check = tx.run("""
+                    OPTIONAL MATCH (a:User {username: $source})
+                    OPTIONAL MATCH (b:User {username: $target})
+                    RETURN a IS NOT NULL AS sourceFound,
+                           b IS NOT NULL AS targetFound,
+                           CASE WHEN a IS NULL OR b IS NULL THEN false
+                                ELSE EXISTS { (a)-[:FOLLOWS]->(b) }
+                           END AS alreadyFollowing""",
+                    params
                 ).single();
 
-                if (!result.get("sourceExists").asBoolean()
-                        || !result.get("targetExists").asBoolean()) {
-                    throw new IllegalArgumentException("User not found.");
+                if (!check.get("sourceFound").asBoolean()) {
+                    throw new IllegalArgumentException("User not found: @" + source);
                 }
-
-                boolean exists = tx.run(
-                    "MATCH (a:User {username: $source})" +
-                    "-[r:FOLLOWS]->" +
-                    "(b:User {username: $target}) " +
-                    "RETURN count(r) > 0 AS exists",
-                    Map.of("source", source, "target", target)
-                ).single().get("exists").asBoolean();
-
-                if (exists) {
+                if (!check.get("targetFound").asBoolean()) {
+                    throw new IllegalArgumentException("User not found: @" + target);
+                }
+                if (check.get("alreadyFollowing").asBoolean()) {
                     throw new IllegalArgumentException(
-                        "You already follow this user."
+                        "You already follow @" + target + "."
                     );
                 }
 
-                tx.run(
-                    "MATCH (a:User {username: $source}), " +
-                    "(b:User {username: $target}) " +
-                    "MERGE (a)-[:FOLLOWS]->(b)",
-                    Map.of("source", source, "target", target)
+                // createdAt marks follows made in the app (dataset follows have none).
+                tx.run("""
+                    MATCH (a:User {username: $source}), (b:User {username: $target})
+                    MERGE (a)-[r:FOLLOWS]->(b)
+                    ON CREATE SET r.createdAt = datetime()""",
+                    params
                 ).consume();
-
                 return null;
             });
         }
@@ -121,25 +113,21 @@ public class Neo4jSocialGraphService implements SocialGraphService {
 
     @Override
     public void unfollow(String sourceUsername, String targetUsername) {
-        try (Session session = driver.session()) {
-            int deleted = session.executeWrite(tx -> {
-                var summary = tx.run(
-                    "MATCH (a:User {username: $source})" +
-                    "-[r:FOLLOWS]->" +
-                    "(b:User {username: $target}) " +
-                    "DELETE r",
-                    Map.of(
-                        "source", key(sourceUsername),
-                        "target", key(targetUsername)
-                    )
-                ).consume();
+        String source = normalizeUsername(sourceUsername);
+        String target = normalizeUsername(targetUsername);
 
-                return summary.counters().relationshipsDeleted();
-            });
+        try (Session session = driver.session()) {
+            int deleted = session.executeWrite(tx ->
+                tx.run("""
+                    MATCH (:User {username: $source})-[r:FOLLOWS]->(:User {username: $target})
+                    DELETE r""",
+                    Map.of("source", source, "target", target)
+                ).consume().counters().relationshipsDeleted()
+            );
 
             if (deleted == 0) {
                 throw new IllegalArgumentException(
-                    "You are not following this user."
+                    "You are not following @" + target + "."
                 );
             }
         }
@@ -147,156 +135,154 @@ public class Neo4jSocialGraphService implements SocialGraphService {
 
     @Override
     public boolean isFollowing(String sourceUsername, String targetUsername) {
-        try (Session session = driver.session()) {
-            return session.executeRead(tx ->
-                tx.run(
-                    "MATCH (a:User {username: $source}) " +
-                    "RETURN EXISTS { " +
-                    "MATCH (a)-[:FOLLOWS]->" +
-                    "(:User {username: $target}) " +
-                    "} AS follows",
-                    Map.of(
-                        "source", key(sourceUsername),
-                        "target", key(targetUsername)
-                    )
-                ).stream()
-                 .findFirst()
-                 .map(r -> r.get("follows").asBoolean())
-                 .orElse(false)
-            );
-        }
+        return readSingle("""
+            OPTIONAL MATCH (:User {username: $source})-[r:FOLLOWS]->(:User {username: $target})
+            RETURN count(r) > 0 AS following""",
+            Map.of(
+                "source", normalizeUsername(sourceUsername),
+                "target", normalizeUsername(targetUsername)
+            )
+        ).get("following").asBoolean();
     }
+
+    // ---------------------------------------------------------------
+    // UC-7 Following and followers
+    // ---------------------------------------------------------------
 
     @Override
     public List<User> getFollowing(String username) {
-        return readUsers(
-            "MATCH (:User {username: $username})" +
-            "-[:FOLLOWS]->(u:User) " +
-            "RETURN " + USER_FIELDS + " " +
-            "ORDER BY username",
-            Map.of("username", key(username))
+        return readUsers("""
+            MATCH (:User {username: $username})-[:FOLLOWS]->(u:User)
+            RETURN %s
+            ORDER BY username""".formatted(USER_FIELDS),
+            Map.of("username", normalizeUsername(username))
         );
     }
 
     @Override
     public List<User> getFollowers(String username) {
-        return readUsers(
-            "MATCH (u:User)-[:FOLLOWS]->" +
-            "(:User {username: $username}) " +
-            "RETURN " + USER_FIELDS + " " +
-            "ORDER BY username",
-            Map.of("username", key(username))
+        return readUsers("""
+            MATCH (u:User)-[:FOLLOWS]->(:User {username: $username})
+            RETURN %s
+            ORDER BY username""".formatted(USER_FIELDS),
+            Map.of("username", normalizeUsername(username))
         );
     }
 
     @Override
-    public List<User> getMutualConnections(
-            String firstUsername, String secondUsername) {
-
-        return readUsers(
-            "MATCH (:User {username: $first})" +
-            "-[:FOLLOWS]->(u:User)<-[:FOLLOWS]-" +
-            "(:User {username: $second}) " +
-            "RETURN DISTINCT " + USER_FIELDS + " " +
-            "ORDER BY username",
-            Map.of(
-                "first", key(firstUsername),
-                "second", key(secondUsername)
-            )
+    public FollowCounts getFollowCounts(String username) {
+        Record row = readSingle("""
+            OPTIONAL MATCH (u:User {username: $username})
+            RETURN CASE WHEN u IS NULL THEN 0 ELSE COUNT { (u)<-[:FOLLOWS]-() } END AS followers,
+                   CASE WHEN u IS NULL THEN 0 ELSE COUNT { (u)-[:FOLLOWS]->() } END AS following""",
+            Map.of("username", normalizeUsername(username))
+        );
+        return new FollowCounts(
+            row.get("followers").asLong(),
+            row.get("following").asLong()
         );
     }
 
+    // ---------------------------------------------------------------
+    // UC-8 Mutual connections
+    // ---------------------------------------------------------------
+
     @Override
-    public List<User> getRecommendations(String username) {
-        return readUsers(
-            "MATCH (me:User {username: $username})" +
-            "-[:FOLLOWS]->(:User)" +
-            "-[:FOLLOWS]->(u:User) " +
-            "WHERE u <> me " +
-            "AND NOT EXISTS { " +
-            "MATCH (me)-[:FOLLOWS]->(u) " +
-            "} " +
-            "RETURN DISTINCT " + USER_FIELDS + " " +
-            "ORDER BY username",
-            Map.of("username", key(username))
+    public List<User> getMutualConnections(String firstUsername, String secondUsername) {
+        String first = normalizeUsername(firstUsername);
+        String second = normalizeUsername(secondUsername);
+
+        if (first.equals(second)) {
+            throw new IllegalArgumentException("Choose two different users.");
+        }
+        requireExists(first);
+        requireExists(second);
+
+        // One graph pattern: both users point at the same node u.
+        return readUsers("""
+            MATCH (:User {username: $first})-[:FOLLOWS]->(u:User)<-[:FOLLOWS]-(:User {username: $second})
+            RETURN DISTINCT %s
+            ORDER BY username""".formatted(USER_FIELDS),
+            Map.of("first", first, "second", second)
         );
     }
 
+    // ---------------------------------------------------------------
+    // UC-9 Friend recommendations (exactly two hops)
+    // ---------------------------------------------------------------
+
     @Override
-    public int getFollowerCount(String username) {
+    public List<Recommendation> getRecommendations(String username, int limit) {
+        int safeLimit = Math.max(1, Math.min(limit, 500));
+
+        // Grouping by u lists each candidate once, however many paths reach them.
+        // pathCount only orders the list (more paths = stronger suggestion).
+        String query = """
+            MATCH (me:User {username: $username})-[:FOLLOWS]->(:User)-[:FOLLOWS]->(u:User)
+            WHERE u <> me
+              AND NOT EXISTS { (me)-[:FOLLOWS]->(u) }
+            WITH u, count(*) AS pathCount
+            RETURN %s, pathCount
+            ORDER BY pathCount DESC, username
+            LIMIT $limit""".formatted(USER_FIELDS);
+
         try (Session session = driver.session()) {
             return session.executeRead(tx ->
-                tx.run(
-                    "MATCH (u:User {username: $username}) " +
-                    "OPTIONAL MATCH (:User)-[r:FOLLOWS]->(u) " +
-                    "RETURN count(r) AS followers",
-                    Map.of("username", key(username))
-                ).stream()
-                 .findFirst()
-                 .map(r -> r.get("followers").asInt())
-                 .orElse(0)
+                tx.run(query, Map.of(
+                    "username", normalizeUsername(username),
+                    "limit", safeLimit
+                )).list(row -> new Recommendation(
+                    UserMapper.toUser(row),
+                    row.get("pathCount").asLong()
+                ))
             );
         }
     }
 
+    // ---------------------------------------------------------------
+    // UC-13 Degrees of separation
+    // ---------------------------------------------------------------
+
     @Override
-    public List<User> getPopularUsers() {
-        return readUsers(
-            "MATCH (u:User) " +
-            "WHERE u.username IS NOT NULL " +
-            "OPTIONAL MATCH (:User)-[r:FOLLOWS]->(u) " +
-            "WITH u, count(r) AS followerCount " +
-            "RETURN " + USER_FIELDS + " " +
-            "ORDER BY followerCount DESC, username",
-            Map.of()
+    public List<User> findShortestPath(String sourceUsername, String targetUsername) {
+        String source = normalizeUsername(sourceUsername);
+        String target = normalizeUsername(targetUsername);
+
+        requireExists(source);
+        requireExists(target);
+
+        if (source.equals(target)) {
+            throw new IllegalArgumentException(
+                "Enter two different usernames (a user is 0 hops from themselves)."
+            );
+        }
+
+        // Directed pattern (->): only follows in the forward direction count.
+        // UNWIND keeps the node order of the path.
+        return readUsers("""
+            MATCH (a:User {username: $source}), (b:User {username: $target})
+            MATCH p = shortestPath((a)-[:FOLLOWS*1..%d]->(b))
+            UNWIND nodes(p) AS u
+            RETURN %s""".formatted(MAX_SEPARATION_HOPS, USER_FIELDS),
+            Map.of("source", source, "target", target)
         );
     }
 
+    // ---------------------------------------------------------------
+    // Dashboard
+    // ---------------------------------------------------------------
+
     @Override
-    public List<User> findShortestPath(
-            String sourceUsername, String targetUsername) {
+    public GraphStats getGraphStats() {
+        long users = readSingle(
+            "MATCH (u:User) RETURN count(u) AS total", Map.of()
+        ).get("total").asLong();
 
-        String source = key(sourceUsername);
-        String target = key(targetUsername);
+        // No labels on the end nodes, so Neo4j answers from its count store.
+        long follows = readSingle(
+            "MATCH ()-[r:FOLLOWS]->() RETURN count(r) AS total", Map.of()
+        ).get("total").asLong();
 
-        try (Session session = driver.session()) {
-            return session.executeRead(tx -> {
-                var result = tx.run(
-                    "MATCH (a:User {username: $source}), " +
-                    "(b:User {username: $target}) " +
-                    "MATCH p = shortestPath(" +
-                    "(a)-[:FOLLOWS*..4]->(b)) " +
-                    "RETURN [n IN nodes(p) | " +
-                    "{username: n.username, " +
-                    "name: coalesce(n.name, n.username), " +
-                    "email: coalesce(n.email, ''), " +
-                    "bio: coalesce(n.bio, '')}] AS path",
-                    Map.of("source", source, "target", target)
-                );
-
-                if (!result.hasNext()) {
-                    return List.of();
-                }
-
-                var nodes = result.single().get("path").asList();
-                List<User> path = new ArrayList<>();
-
-                for (Object item : nodes) {
-                    @SuppressWarnings("unchecked")
-                    Map<String, Object> node =
-                        (Map<String, Object>) item;
-
-                    path.add(new User(
-                        (String) node.get("username"),
-                        (String) node.get("name"),
-                        (String) node.get("email"),
-                        "",
-                        (String) node.get("bio")
-                    ));
-                }
-
-                return path;
-            });
-        }
+        return new GraphStats(users, follows);
     }
 }

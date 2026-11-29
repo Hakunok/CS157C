@@ -1,21 +1,36 @@
 package com.socialgraph.service;
 
 import com.socialgraph.model.User;
-
 import org.neo4j.driver.Driver;
 import org.neo4j.driver.Session;
 
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
+import static com.socialgraph.service.UserMapper.USER_FIELDS;
+import static com.socialgraph.service.UserMapper.normalizeUsername;
+
+/**
+ * UC-10 View all users and UC-11 Search users.
+ *
+ * An empty search text matches everyone, so "View All Users" is the
+ * same query with no filter. Results are paged because the dataset
+ * has more than 80,000 users.
+ */
 public class UserSearchService {
 
-    public record UserSearchResult(
-        User user,
-        boolean following
-    ) {}
+    /** A user plus whether the logged-in user already follows them. */
+    public record UserSearchResult(User user, boolean following) {}
+
+    private static final int MAX_PAGE_SIZE = 100;
+
+    // Case-insensitive partial match on name or username.
+    private static final String MATCH_FILTER = """
+        MATCH (u:User)
+        WHERE u.username IS NOT NULL
+          AND (toLower(coalesce(u.name, '')) CONTAINS $search
+               OR u.username CONTAINS $search)""";
 
     private final Driver driver;
 
@@ -23,172 +38,52 @@ public class UserSearchService {
         this.driver = driver;
     }
 
-    private String normalize(String value) {
-        return value == null
-            ? ""
-            : value.trim().toLowerCase(Locale.ROOT);
+    private static String normalizeSearch(String text) {
+        String value = text == null ? "" : text.trim().toLowerCase(Locale.ROOT);
+        return value.startsWith("@") ? value.substring(1) : value;
     }
 
-    private Map<String, Object> parameters(
-            String searchText,
-            int page,
-            int pageSize) {
-
-        int safePage = Math.max(0, page);
-        int safeSize = Math.max(1, Math.min(pageSize, 100));
-
-        return Map.of(
-            "search", normalize(searchText),
-            "skip", (long) safePage * safeSize,
-            "limit", safeSize
-        );
-    }
-
-    /**
-     * Returns a page of users without follow information.
-     * Retained for compatibility with existing frontend code.
-     */
-    public List<User> searchUsers(
-            String searchText,
-            int page,
-            int pageSize) {
-
-        Map<String, Object> params =
-            parameters(searchText, page, pageSize);
-
-        try (Session session = driver.session()) {
-            return session.executeRead(tx -> {
-                var result = tx.run(
-                    "MATCH (u:User) " +
-                    "WHERE u.username IS NOT NULL " +
-                    "AND (" +
-                    "toLower(coalesce(u.name, '')) CONTAINS $search " +
-                    "OR toLower(u.username) CONTAINS $search" +
-                    ") " +
-                    "RETURN u.username AS username, " +
-                    "coalesce(u.name, u.username) AS name, " +
-                    "coalesce(u.email, '') AS email, " +
-                    "coalesce(u.bio, '') AS bio " +
-                    "ORDER BY username " +
-                    "SKIP $skip LIMIT $limit",
-                    params
-                );
-
-                List<User> users = new ArrayList<>();
-
-                while (result.hasNext()) {
-                    var row = result.next();
-
-                    users.add(new User(
-                        row.get("username").asString(),
-                        row.get("name").asString(),
-                        row.get("email").asString(),
-                        "",
-                        row.get("bio").asString()
-                    ));
-                }
-
-                return users;
-            });
-        }
-    }
-
-    /**
-     * Retrieves user profiles and follow statuses
-     * in one Neo4j query.
-     */
+    /** One page of matching users, sorted by username, with follow status. */
     public List<UserSearchResult> searchWithFollowStatus(
-            String currentUsername,
-            String searchText,
-            int page,
-            int pageSize) {
+            String currentUsername, String searchText, int page, int pageSize) {
 
-        if (currentUsername == null ||
-                currentUsername.isBlank()) {
-            throw new IllegalArgumentException(
-                "Current username is required."
-            );
-        }
+        int size = Math.max(1, Math.min(pageSize, MAX_PAGE_SIZE));
+        long skip = (long) Math.max(0, page) * size;
 
-        Map<String, Object> paging =
-            parameters(searchText, page, pageSize);
+        String query = MATCH_FILTER + """
+
+            WITH u
+            ORDER BY u.username
+            SKIP $skip LIMIT $limit
+            MATCH (me:User {username: $me})
+            RETURN %s,
+                   EXISTS { (me)-[:FOLLOWS]->(u) } AS following
+            ORDER BY username""".formatted(USER_FIELDS);
 
         Map<String, Object> params = Map.of(
-            "currentUsername", normalize(currentUsername),
-            "search", paging.get("search"),
-            "skip", paging.get("skip"),
-            "limit", paging.get("limit")
+            "me", normalizeUsername(currentUsername),
+            "search", normalizeSearch(searchText),
+            "skip", skip,
+            "limit", size
         );
-
-        try (Session session = driver.session()) {
-            return session.executeRead(tx -> {
-                var result = tx.run(
-                    "MATCH (u:User) " +
-                    "WHERE u.username IS NOT NULL " +
-                    "AND (" +
-                    "toLower(coalesce(u.name, '')) CONTAINS $search " +
-                    "OR toLower(u.username) CONTAINS $search" +
-                    ") " +
-                    "WITH u " +
-                    "ORDER BY u.username " +
-                    "SKIP $skip LIMIT $limit " +
-                    "OPTIONAL MATCH (me:User " +
-                    "{username: $currentUsername}) " +
-                    "RETURN u.username AS username, " +
-                    "coalesce(u.name, u.username) AS name, " +
-                    "coalesce(u.email, '') AS email, " +
-                    "coalesce(u.bio, '') AS bio, " +
-                    "EXISTS { " +
-                    "MATCH (me)-[:FOLLOWS]->(u) " +
-                    "} AS following " +
-                    "ORDER BY username",
-                    params
-                );
-
-                List<UserSearchResult> users =
-                    new ArrayList<>();
-
-                while (result.hasNext()) {
-                    var row = result.next();
-
-                    User user = new User(
-                        row.get("username").asString(),
-                        row.get("name").asString(),
-                        row.get("email").asString(),
-                        "",
-                        row.get("bio").asString()
-                    );
-
-                    users.add(new UserSearchResult(
-                        user,
-                        row.get("following").asBoolean()
-                    ));
-                }
-
-                return users;
-            });
-        }
-    }
-
-    /**
-     * Counts users matching a full or partial
-     * name or username.
-     */
-    public long countUsers(String searchText) {
-        String query = normalize(searchText);
 
         try (Session session = driver.session()) {
             return session.executeRead(tx ->
-                tx.run(
-                    "MATCH (u:User) " +
-                    "WHERE u.username IS NOT NULL " +
-                    "AND (" +
-                    "toLower(coalesce(u.name, '')) CONTAINS $search " +
-                    "OR toLower(u.username) CONTAINS $search" +
-                    ") " +
-                    "RETURN count(u) AS total",
-                    Map.of("search", query)
-                ).single().get("total").asLong()
+                tx.run(query, params).list(row -> new UserSearchResult(
+                    UserMapper.toUser(row),
+                    row.get("following").asBoolean()
+                ))
+            );
+        }
+    }
+
+    /** Number of users matching the search text (all users when empty). */
+    public long countUsers(String searchText) {
+        try (Session session = driver.session()) {
+            return session.executeRead(tx ->
+                tx.run(MATCH_FILTER + "\nRETURN count(u) AS total",
+                       Map.of("search", normalizeSearch(searchText)))
+                  .single().get("total").asLong()
             );
         }
     }

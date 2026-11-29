@@ -10,17 +10,33 @@ import javax.crypto.SecretKeyFactory;
 import javax.crypto.spec.PBEKeySpec;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
-import java.util.ArrayList;
 import java.util.Base64;
-import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 
+import static com.socialgraph.service.UserMapper.USER_FIELDS;
+import static com.socialgraph.service.UserMapper.normalizeUsername;
+
+/**
+ * User management use cases: UC-1 register, UC-2 log in,
+ * UC-3 view profile, UC-4 edit profile.
+ *
+ * Passwords are stored only as PBKDF2-HMAC-SHA256 hashes in the format
+ * iterations:base64(salt):base64(hash). database/generate_profiles.py
+ * writes the same format for the demo accounts.
+ */
 public class Neo4jAuthService {
 
-    private static final int ITERATIONS = 210000;
+    private static final int ITERATIONS = 210_000;
     private static final int KEY_LENGTH = 256;
     private static final int SALT_LENGTH = 16;
+    private static final int MAX_BIO_LENGTH = 280;
+
+    private static final String USERNAME_PATTERN = "[a-z0-9_]{3,30}";
+    private static final String EMAIL_PATTERN = "^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$";
+
+    /** Profile fields plus the hash, used only inside this class. */
+    private static final String FIELDS_WITH_HASH =
+        USER_FIELDS + ", coalesce(u.passwordHash, '') AS passwordHash";
 
     private final Driver driver;
     private final SecureRandom random = new SecureRandom();
@@ -29,66 +45,33 @@ public class Neo4jAuthService {
         this.driver = driver;
     }
 
-    private String normalize(String username) {
-        if (username == null) {
-            throw new IllegalArgumentException("Username is required.");
-        }
-        return username.trim().toLowerCase(Locale.ROOT);
-    }
+    // ---------------------------------------------------------------
+    // UC-1 Register
+    // ---------------------------------------------------------------
 
-    private User toUser(Record record) {
-        return new User(
-            record.get("username").asString(),
-            record.get("name").asString(),
-            record.get("email").asString(),
-            record.get("passwordHash").asString(""),
-            record.get("bio").asString("")
-        );
-    }
+    public User register(String name, String username, String email,
+                         String password, String bio) {
 
-    private static final String USER_FIELDS =
-        "u.username AS username, " +
-        "coalesce(u.name, u.username) AS name, " +
-        "coalesce(u.email, '') AS email, " +
-        "coalesce(u.passwordHash, '') AS passwordHash, " +
-        "coalesce(u.bio, '') AS bio";
+        name = trim(name);
+        email = trim(email);
+        bio = trim(bio);
 
-    public User register(
-            String name,
-            String username,
-            String email,
-            String password,
-            String bio) {
-
-        if (name == null || email == null || password == null) {
+        if (name.isEmpty() || username == null || username.isBlank()
+                || email.isEmpty() || password == null || password.isEmpty()) {
             throw new IllegalArgumentException(
                 "Name, username, email, and password are required."
             );
         }
 
-        name = name.trim();
-        username = normalize(username);
-        email = email.trim();
-        bio = bio == null ? "" : bio.trim();
+        username = normalizeUsername(username);
 
-        if (name.isBlank() || username.isBlank()
-                || email.isBlank() || password.isBlank()) {
+        if (!username.matches(USERNAME_PATTERN)) {
             throw new IllegalArgumentException(
-                "Name, username, email, and password are required."
+                "Username must be 3-30 characters: letters, numbers, or underscores."
             );
         }
-
-        if (!username.matches("[a-z0-9_]{3,30}")) {
-            throw new IllegalArgumentException(
-                "Username must contain 3-30 letters, numbers, or underscores."
-            );
-        }
-
-        if (!email.matches("^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$")) {
-            throw new IllegalArgumentException(
-                "Enter a valid email address."
-            );
-        }
+        validateEmail(email);
+        validateBio(bio);
 
         if (password.length() < 8) {
             throw new IllegalArgumentException(
@@ -96,145 +79,117 @@ public class Neo4jAuthService {
             );
         }
 
-        String hash = hashPassword(password);
-
         Map<String, Object> params = Map.of(
             "username", username,
             "name", name,
             "email", email,
-            "passwordHash", hash,
+            "passwordHash", hashPassword(password),
             "bio", bio
         );
 
         try (Session session = driver.session()) {
             return session.executeWrite(tx -> {
-                boolean exists = tx.run(
-                    "MATCH (u:User {username: $username}) " +
-                    "RETURN count(u) > 0 AS exists",
+                boolean taken = tx.run("""
+                    OPTIONAL MATCH (u:User {username: $username})
+                    RETURN u IS NOT NULL AS taken""",
                     params
-                ).single().get("exists").asBoolean();
+                ).single().get("taken").asBoolean();
 
-                if (exists) {
+                if (taken) {
                     throw new IllegalArgumentException(
-                        "This username is already registered."
+                        "Username @" + params.get("username") + " is already registered."
                     );
                 }
 
-                Record record = tx.run(
-                    "CREATE (u:User { " +
-                    "username: $username, " +
-                    "name: $name, " +
-                    "email: $email, " +
-                    "passwordHash: $passwordHash, " +
-                    "bio: $bio, " +
-                    "createdAt: datetime() " +
-                    "}) " +
-                    "RETURN " + USER_FIELDS,
+                // source = 'app' separates registered users from dataset users.
+                Record row = tx.run("""
+                    CREATE (u:User {
+                        username: $username,
+                        name: $name,
+                        email: $email,
+                        passwordHash: $passwordHash,
+                        bio: $bio,
+                        source: 'app',
+                        createdAt: datetime()
+                    })
+                    RETURN %s""".formatted(USER_FIELDS),
                     params
                 ).single();
 
-                return toUser(record);
+                return UserMapper.toUser(row);
             });
         } catch (ClientException ex) {
+            // The unique constraint on username is the final safety net.
             if (ex.code().contains("ConstraintValidationFailed")) {
                 throw new IllegalArgumentException(
-                    "This username is already registered."
+                    "Username @" + username + " is already registered."
                 );
             }
             throw ex;
         }
     }
 
+    // ---------------------------------------------------------------
+    // UC-2 Log in
+    // ---------------------------------------------------------------
+
     public User login(String username, String password) {
-        if (username == null || password == null) {
-            throw new IllegalArgumentException(
-                "Invalid username or password."
-            );
+        if (username == null || username.isBlank()
+                || password == null || password.isEmpty()) {
+            throw new IllegalArgumentException("Enter your username and password.");
         }
 
-        User user = findUser(username);
+        Record row = findRowWithHash(normalizeUsername(username));
 
-        if (user == null || user.getPasswordHash().isBlank()
-                || !verifyPassword(password, user.getPasswordHash())) {
-            throw new IllegalArgumentException(
-                "Invalid username or password."
-            );
+        // Same message for unknown user and wrong password, so the
+        // login screen does not reveal which usernames exist.
+        if (row == null || !verifyPassword(password, row.get("passwordHash").asString())) {
+            throw new IllegalArgumentException("Invalid username or password.");
         }
 
-        return user;
+        return UserMapper.toUser(row);
     }
 
+    // ---------------------------------------------------------------
+    // UC-3 View profile
+    // ---------------------------------------------------------------
+
+    /** Returns the user's public profile, or null if not found. */
     public User findUser(String username) {
-        if (username == null || username.isBlank()) {
-            return null;
-        }
+        Record row = findRowWithHash(normalizeUsername(username));
+        return row == null ? null : UserMapper.toUser(row);
+    }
 
+    private Record findRowWithHash(String username) {
         try (Session session = driver.session()) {
             return session.executeRead(tx -> {
-                var result = tx.run(
-                    "MATCH (u:User {username: $username}) " +
-                    "RETURN " + USER_FIELDS,
-                    Map.of("username", normalize(username))
+                var result = tx.run("""
+                    MATCH (u:User {username: $username})
+                    RETURN %s""".formatted(FIELDS_WITH_HASH),
+                    Map.of("username", username)
                 );
-
-                return result.hasNext()
-                    ? toUser(result.next())
-                    : null;
+                return result.hasNext() ? result.next() : null;
             });
         }
     }
 
-    public List<User> getAllUsers() {
-        try (Session session = driver.session()) {
-            return session.executeRead(tx -> {
-                List<User> users = new ArrayList<>();
+    // ---------------------------------------------------------------
+    // UC-4 Edit profile (username is never changed)
+    // ---------------------------------------------------------------
 
-                var result = tx.run(
-                    "MATCH (u:User) " +
-                    "WHERE u.username IS NOT NULL " +
-                    "RETURN " + USER_FIELDS + " " +
-                    "ORDER BY username"
-                );
+    public User updateProfile(String username, String name, String email, String bio) {
+        name = trim(name);
+        email = trim(email);
+        bio = trim(bio);
 
-                while (result.hasNext()) {
-                    users.add(toUser(result.next()));
-                }
-
-                return users;
-            });
+        if (name.isEmpty()) {
+            throw new IllegalArgumentException("Name cannot be empty.");
         }
-    }
-
-    public User updateProfile(
-            String username,
-            String name,
-            String email,
-            String bio) {
-
-        if (name == null || email == null) {
-            throw new IllegalArgumentException(
-                "Name and email are required."
-            );
-        }
-
-        name = name.trim();
-        email = email.trim();
-        bio = bio == null ? "" : bio.trim();
-
-        if (name.isBlank()) {
-            throw new IllegalArgumentException(
-                "Name cannot be empty."
-            );
-        }
-
-        if (!email.matches("^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$")) {
-            throw new IllegalArgumentException(
-                "Enter a valid email address."
-            );
-        }
+        validateEmail(email);
+        validateBio(bio);
 
         Map<String, Object> params = Map.of(
-            "username", normalize(username),
+            "username", normalizeUsername(username),
             "name", name,
             "email", email,
             "bio", bio
@@ -242,95 +197,93 @@ public class Neo4jAuthService {
 
         try (Session session = driver.session()) {
             return session.executeWrite(tx -> {
-                var result = tx.run(
-                    "MATCH (u:User {username: $username}) " +
-                    "SET u.name = $name, " +
-                    "u.email = $email, " +
-                    "u.bio = $bio " +
-                    "RETURN " + USER_FIELDS,
+                var result = tx.run("""
+                    MATCH (u:User {username: $username})
+                    SET u.name = $name,
+                        u.email = $email,
+                        u.bio = $bio,
+                        u.updatedAt = datetime()
+                    RETURN %s""".formatted(USER_FIELDS),
                     params
                 );
 
                 if (!result.hasNext()) {
-                    throw new IllegalArgumentException(
-                        "User not found."
-                    );
+                    throw new IllegalArgumentException("User not found.");
                 }
-
-                return toUser(result.next());
+                return UserMapper.toUser(result.next());
             });
         }
     }
 
+    // ---------------------------------------------------------------
+    // Validation
+    // ---------------------------------------------------------------
+
+    private static String trim(String value) {
+        return value == null ? "" : value.trim();
+    }
+
+    private static void validateEmail(String email) {
+        if (!email.matches(EMAIL_PATTERN)) {
+            throw new IllegalArgumentException("Enter a valid email address.");
+        }
+    }
+
+    private static void validateBio(String bio) {
+        if (bio.length() > MAX_BIO_LENGTH) {
+            throw new IllegalArgumentException(
+                "Bio must be at most " + MAX_BIO_LENGTH + " characters."
+            );
+        }
+    }
+
+    // ---------------------------------------------------------------
+    // Password hashing (PBKDF2-HMAC-SHA256)
+    // ---------------------------------------------------------------
+
     private String hashPassword(String password) {
         byte[] salt = new byte[SALT_LENGTH];
         random.nextBytes(salt);
-
         byte[] hash = deriveKey(password, salt, ITERATIONS);
 
-        return ITERATIONS + ":" +
-            Base64.getEncoder().encodeToString(salt) + ":" +
-            Base64.getEncoder().encodeToString(hash);
+        return ITERATIONS + ":"
+            + Base64.getEncoder().encodeToString(salt) + ":"
+            + Base64.getEncoder().encodeToString(hash);
     }
 
+    /** Empty or malformed hashes never match, so dataset users cannot log in. */
     private boolean verifyPassword(String password, String stored) {
         try {
             String[] parts = stored.split(":");
-
             if (parts.length != 3) {
                 return false;
             }
 
             int iterations = Integer.parseInt(parts[0]);
-
-            if (iterations < 1 || iterations > 1000000) {
+            if (iterations < 1 || iterations > 1_000_000) {
                 return false;
             }
 
             byte[] salt = Base64.getDecoder().decode(parts[1]);
             byte[] expected = Base64.getDecoder().decode(parts[2]);
-
-            if (salt.length != SALT_LENGTH ||
-                    expected.length != KEY_LENGTH / 8) {
+            if (salt.length != SALT_LENGTH || expected.length != KEY_LENGTH / 8) {
                 return false;
             }
 
-            byte[] actual = deriveKey(
-                password, salt, iterations
-            );
-
-            return MessageDigest.isEqual(expected, actual);
-
+            return MessageDigest.isEqual(expected, deriveKey(password, salt, iterations));
         } catch (RuntimeException ex) {
             return false;
         }
     }
 
-    private byte[] deriveKey(
-            String password,
-            byte[] salt,
-            int iterations) {
-
-        PBEKeySpec spec = new PBEKeySpec(
-            password.toCharArray(),
-            salt,
-            iterations,
-            KEY_LENGTH
-        );
-
+    private byte[] deriveKey(String password, byte[] salt, int iterations) {
+        PBEKeySpec spec = new PBEKeySpec(password.toCharArray(), salt, iterations, KEY_LENGTH);
         try {
-            SecretKeyFactory factory =
-                SecretKeyFactory.getInstance(
-                    "PBKDF2WithHmacSHA256"
-                );
-
-            return factory.generateSecret(spec).getEncoded();
-
+            return SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+                .generateSecret(spec)
+                .getEncoded();
         } catch (Exception ex) {
-            throw new IllegalStateException(
-                "Password hashing failed.", ex
-            );
-
+            throw new IllegalStateException("Password hashing failed.", ex);
         } finally {
             spec.clearPassword();
         }

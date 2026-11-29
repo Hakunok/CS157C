@@ -1,52 +1,43 @@
 # Dataset and Data Preparation
 
-> DRAFT: check the items marked **TODO** before this goes into the report.
+## Dataset source
 
-## Source
+Our project uses the public **Social circles: Twitter** dataset from the
+Stanford Network Analysis Project (SNAP).
 
-- **Dataset:** Twitter social circles (`ego-Twitter`), Stanford SNAP collection.
-  **TODO:** confirm with Hakunok, who added the cleaned files (commit `42a78f6`). SNAP lists 81,306 nodes and 1,768,149 edges for this dataset, and our files have 81,306 users and 1,768,135 follows.
-- **Original contents:** anonymized numeric Twitter user IDs and directed "follows" edges. It has no names, emails, bios or passwords.
-- **Citation:** J. McAuley and J. Leskovec. *Learning to Discover Social Circles in Ego Networks.* NIPS, 2012. **TODO:** confirm.
+Official dataset page:
 
-## Cleaned files (repo root)
+https://snap.stanford.edu/data/egonets-Twitter.html
 
-| File | Columns | Rows | Checks (run 2026-11-27) |
-|---|---|---|---|
-| `users.csv` | `userId` | 81,306 | no duplicate IDs |
-| `follows.csv` | `source,target` (source follows target) | 1,768,135 | no self-follows, no duplicate edges, every ID exists in `users.csv` |
+We used the file `twitter_combined.txt.gz`, which combines the edges from all
+973 Twitter ego networks. The original dataset contains:
 
-**TODO:** Hakunok to describe the cleaning step, for example what removed the 14 edges.
+- 81,306 user nodes
+- 1,768,149 directed follow relationships
 
-## What is real and what is synthetic
+The dataset consists of Twitter social circles, also called lists. It provides
+anonymized numeric user IDs and directed follow relationships, but it does not
+provide the profile information our application needs, such as names, email
+addresses, biographies, or passwords.
 
-| Property | Origin |
-|---|---|
-| `userId` | **Real**, from the dataset |
-| `FOLLOWS` relationships | **Real**, from the dataset |
-| `username` | Derived: `user_<userId>` |
-| `name` | **Synthetic**: random first and last name from fixed lists |
-| `email` | **Synthetic**: `user_<userId>@example.com` (`example.com` is reserved for documentation, so these never reach a real person) |
-| `bio` | **Synthetic**: random template, empty for about 25% of users |
-| `passwordHash` | **Synthetic**: see below |
+The combined edge list was converted into the project's `follows.csv` file
+before being imported into Neo4j.
 
-Profiles come from `database/generate_profiles.py` with a fixed random seed (157), so everyone who runs it gets the same names and bios.
+The dataset citation is:
 
-## Passwords for imported accounts
+> J. McAuley and J. Leskovec. “Learning to Discover Social Circles in Ego
+> Networks.” NIPS, 2012.
 
-The specification says imported accounts must not share a known default password.
+## Data preparation
 
-- **20 demo accounts** get a unique random password, hashed with PBKDF2-HMAC-SHA256 (210,000 iterations, 16-byte salt), the same format `Neo4jAuthService` uses. The plain passwords are written to `database/demo_accounts.csv`, which is gitignored and shared privately within the team.
-- **All other imported accounts** have an empty `passwordHash`. `Neo4jAuthService.login()` rejects an empty hash, so nobody can log in as them.
-- Users who register through the app get their own hashed password as normal.
+The project stores the prepared data in two CSV files:
 
-## Final graph counts
+| File | Contents | Number of records |
+|---|---|---:|
+| `users.csv` | User IDs | 81,306 |
+| `follows.csv` | Directed follow relationships | 1,768,135 |
 
-Verified on a test import, 2026-11-27. Users who register through the app add to the node count.
+Each row in `follows.csv` has the following format:
 
-| Item | Count |
-|---|---|
-| `:User` nodes | 81,306 |
-| `:FOLLOWS` relationships | 1,768,135 |
-
-The spec's minimum is 1,000 nodes and 5,000 relationships.
+```text
+source,target
